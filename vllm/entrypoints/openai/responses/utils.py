@@ -65,7 +65,24 @@ logger = init_logger(__name__)
 
 
 def custom_tool_names(tools: list[Tool] | None) -> frozenset[str]:
-    return frozenset(tool.name for tool in tools or [] if tool.type == "custom")
+    """Names custom tool calls use, as the model reports them.
+
+    Namespaced custom tools are flattened to `<namespace>__<name>`, matching
+    the function shim `get_function_tools` shows the model (#69459).
+    """
+    from vllm.tool_parsers.utils import flat_namespace_tool_name
+
+    names: list[str] = []
+    for tool in tools or []:
+        if tool.type == "custom":
+            names.append(tool.name)
+        elif tool.type == "namespace":
+            names.extend(
+                flat_namespace_tool_name(tool.name, namespaced_tool.name)
+                for namespaced_tool in tool.tools
+                if namespaced_tool.type == "custom"
+            )
+    return frozenset(names)
 
 
 def tool_search_names(tools: list[Tool] | None) -> frozenset[str]:
@@ -311,12 +328,16 @@ def build_response_output_items(
                 func_name=tool_call.name, idx=idx
             )
             if tool_call.name in custom_names:
+                call_name = resolve_responses_tool_call_name(
+                    tool_call.name, tool_call_name_map=tool_call_name_map
+                )
                 outputs.append(
                     ResponseCustomToolCall(
                         id=f"ctc_{random_uuid()}",
                         call_id=call_id,
                         type="custom_tool_call",
-                        name=tool_call.name,
+                        name=call_name.name,
+                        namespace=call_name.namespace,
                         input=decode_custom_tool_input(tool_call.arguments),
                     )
                 )

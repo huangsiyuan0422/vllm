@@ -79,8 +79,16 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
-from vllm.multimodal.parse import ImageSize, MultiModalDataItems, VideoProcessorItems
+from vllm.multimodal.inputs import (
+    MultiModalFieldConfig,
+    MultiModalKwargsItems,
+    VideoItem,
+)
+from vllm.multimodal.parse import (
+    ImageSize,
+    MultiModalDataItems,
+    MultiModalDataParser,
+)
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
@@ -89,7 +97,6 @@ from vllm.multimodal.processing import (
     PromptUpdate,
     PromptUpdateDetails,
 )
-from vllm.multimodal.processing.processor import HFMultiModalInputs
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv, round_up
@@ -286,6 +293,15 @@ class MuseGlimmerVideoPixelInputs(TensorSchema):
 
 
 class MuseGlimmerProcessingInfo(BaseProcessingInfo):
+    def get_data_parser(self) -> MultiModalDataParser:
+        # The HF processor derives `Time:` labels from the loader's original
+        # fps and frame indices; the default parser strips them (#76073).
+        return MultiModalDataParser(
+            video_needs_metadata=True,
+            expected_hidden_size=self._get_expected_hidden_size(),
+            allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
+        )
+
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         if not _muse_glimmer_has_vision(self.get_hf_config()):
             return {}
@@ -454,6 +470,39 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
 
 
 class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessingInfo]):
+    def _get_dummy_videos(
+        self,
+        *,
+        width: int,
+        height: int,
+        num_frames: int,
+        num_videos: int,
+        overrides: VideoDummyOptions | None = None,
+    ) -> list[VideoItem]:
+        # `video_needs_metadata=True` makes the parser reject a bare ndarray,
+        # so dummy videos (warmup, profiling) must carry metadata too.
+        videos = super()._get_dummy_videos(
+            width=width,
+            height=height,
+            num_frames=num_frames,
+            num_videos=num_videos,
+            overrides=overrides,
+        )
+        return [
+            (
+                video,
+                {
+                    "fps": 2.0,
+                    "duration": video.shape[0] / 2.0,
+                    "total_num_frames": video.shape[0],
+                    "frames_indices": list(range(video.shape[0])),
+                    "video_backend": "opencv",
+                    "do_sample_frames": False,
+                },
+            )
+            for video in videos
+        ]
+
     def get_dummy_text(self, mm_counts: Mapping[str, int]) -> str:
         return IMAGE_TOKEN * mm_counts.get("image", 0) + VIDEO_TOKEN * mm_counts.get(
             "video", 0
@@ -509,23 +558,6 @@ class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessing
 class MuseGlimmerMultiModalProcessor(
     BaseMultiModalProcessor[MuseGlimmerProcessingInfo]
 ):
-    def _get_hf_mm_inputs(
-        self,
-        mm_items: MultiModalDataItems,
-        hf_kwargs: Mapping[str, object],
-    ) -> HFMultiModalInputs:
-        inputs = super()._get_hf_mm_inputs(mm_items, hf_kwargs)
-        videos = inputs.hf_data.get("videos")
-        if isinstance(videos, list):
-            # The parser keeps optional source FPS and frame indices separately.
-            metadata = mm_items.get_items("video", VideoProcessorItems).metadata
-            assert isinstance(metadata, list)
-            inputs.hf_data["videos"] = [
-                (frames, meta) if meta is not None else frames
-                for frames, meta in zip(videos, metadata, strict=True)
-            ]
-        return inputs
-
     def _call_hf_processor(
         self,
         hf_data: Mapping[str, object],
